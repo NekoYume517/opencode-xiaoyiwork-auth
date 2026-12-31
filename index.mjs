@@ -888,6 +888,33 @@ function observeMax(bucket, key, amount) {
   return next
 }
 
+/**
+ * 体验版免费积分的时间口径（官方《小艺AI会员介绍》FAQ #7）：
+ * 体验版每月 1 日到账 200 分，余额当月月底到期清零；首次获得后自动发放，
+ * 不是签到。只有“纯体验版免费池”才能这样推导——一旦混入购买/赠送/补偿，
+ * 或已是付费套餐，各桶周期不同，不替它们编时间。
+ */
+function trialFreeClock(points, membership, now = Date.now()) {
+  if (!points || points.freePoints == null || points.totalPoints == null) return null
+  const totalPoints = num(points.totalPoints)
+  const freeOnly =
+    num(points.freePoints) === totalPoints &&
+    !num(points.purchasedPoints) &&
+    !num(points.giftPoints) &&
+    !num(points.compstPoints)
+  const isTrial = /体验版/.test(String(membership?.skuGroupName || ''))
+  if (!freeOnly || !isTrial || totalPoints < 0) return null
+  const bj = new Date(now + 8 * 3600_000)
+  const y = bj.getUTCFullYear()
+  const m = bj.getUTCMonth()
+  const nextStart = Date.UTC(y, m + 1, 1, 0, 0, 0) - 8 * 3600_000
+  return {
+    resetsAt: new Date(nextStart).toISOString(),
+    runsOutAt: new Date(nextStart - 1).toISOString(),
+    runsOut: totalPoints,
+  }
+}
+
 /* ========================================================================== */
 /* 幂等续期（usage / models 内部复用）                                          */
 /* ========================================================================== */
@@ -1300,11 +1327,11 @@ export const XiaoyiWorkAuthPlugin = async (input) => {
          * 额度有两个互不相干的桶，别混成一个数字：
          *   ① 会员积分 pool（agentId=1 的 celiaPremiumPrivilege.aiPoints）
          *      freePoints=200 免费额度 / purchasedPoints 购买 / giftPoints 赠送 / compstPoints 补偿
-         *      —— 上游**不给**任何重置日期或有效期字段（aiPointDetailDisplay:false）
+         *      —— 上游接口不给重置日期；纯体验版免费池按官方规则推导每月 1 日刷新、
+         *      月底作废；混合桶/付费套餐不编造时间。
          *   ② 权益包（平台 agentId 的 privilegeList）
          *      privilegeDetail 里带"剩余积分：N"，expireTime 是**作废**时间（不是按月重置）
-         * 所以：能报的日期只有一个——权益包到期（用 runsOutAt 表达），
-         * 免费积分的"重置日"上游没给，不编。
+         * 权益包到期仍只用 runsOutAt 表达。
          */
         const fmtDate = (ms) =>
           new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }).replace(/:\d{2}$/, '')
@@ -1322,6 +1349,7 @@ export const XiaoyiWorkAuthPlugin = async (input) => {
             num(points.compstPoints) ? `补偿 ${num(points.compstPoints)}` : null,
           ].filter(Boolean)
           const total = observeMax(bucket, 'membership', totalPoints)
+          const freeClock = trialFreeClock(points, membership)
           windows.push({
             name: `会员积分（${membership.skuGroupName || '小艺'}）`,
             display: `剩余 ${totalPoints} / 总计 ${total} 点${breakdown.length ? '（' + breakdown.join(' / ') + '）' : ''}`,
@@ -1329,6 +1357,7 @@ export const XiaoyiWorkAuthPlugin = async (input) => {
             amount: Math.max(0, total - totalPoints),
             limit: total,
             unit: '点',
+            ...(freeClock || {}),
           })
         }
 
@@ -1459,6 +1488,7 @@ export const _internal = {
   queryCatalog,
   queryBilling,
   ensureFreshState,
+  trialFreeClock,
 }
 
 /* 只导出这一个函数作为插件；magpie 会把入口的每个函数导出都当插件调用 */
